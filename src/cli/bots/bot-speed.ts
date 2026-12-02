@@ -1,8 +1,9 @@
 import { BOT_AGENTS, isBotAgent, type BotAgent } from '../../shared/bot-types'
-import type {
-  BotSpeedListResult,
-  BotSpeedScope,
-  BotSpeedSetResult
+import {
+  BOT_SPEED_RPC_TIMEOUT_MS,
+  type BotSpeedListResult,
+  type BotSpeedScope,
+  type BotSpeedSetResult
 } from '../../shared/bots/bot-speed-types'
 import { getOptionalStringFlag } from '../arguments/flags'
 import { callerChat } from '../automations/automation-caller-chat'
@@ -109,22 +110,33 @@ export const BOT_SPEED_HANDLERS: Record<string, CommandHandler> = {
   'bot speed': async ({ flags, client, json }) => {
     const target = parseBotSpeedListArgs(flags)
     const result = await client
-      .call<BotSpeedListResult>('bots.speed.list', {
-        ...callerChat(),
-        ...target
-      })
+      .call<BotSpeedListResult>(
+        'bots.speed.list',
+        {
+          ...callerChat(),
+          ...target
+        },
+        { timeoutMs: BOT_SPEED_RPC_TIMEOUT_MS }
+      )
       .catch((error: unknown) => {
         throw explainBotSpeedRpcError(error)
       })
     printResult(result, json, formatBotSpeedList)
+    if (result.result.failures?.length) {
+      process.exitCode = 1
+    }
   },
   'bot speed set': async ({ flags, client, json }) => {
     const parsed = parseBotSpeedSetArgs(flags)
     const result = await client
-      .call<BotSpeedSetResult>('bots.speed.set', {
-        ...callerChat(),
-        ...parsed
-      })
+      .call<BotSpeedSetResult>(
+        'bots.speed.set',
+        {
+          ...callerChat(),
+          ...parsed
+        },
+        { timeoutMs: BOT_SPEED_RPC_TIMEOUT_MS }
+      )
       .catch((error: unknown) => {
         throw explainBotSpeedRpcError(error)
       })

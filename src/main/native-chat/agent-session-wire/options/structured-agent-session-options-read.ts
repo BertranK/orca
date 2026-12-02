@@ -30,6 +30,7 @@ import { structuredAgentSessionImmediatePermission } from './structured-agent-se
 import type { StructuredAgentSessionMutationContext } from '../operations/structured-agent-session-mutation-context'
 import { readStructuredSessionRecovery } from '../recovery/structured-agent-session-recovery-read'
 import { fillUnknownModelEfforts } from '../../../../shared/agent-session/options/model-catalog/agent-session-model-efforts'
+import { waitForPromiseWithSignal } from '../../../../shared/concurrency/abort-signal-reason'
 
 /** A live child's own answer, or the answer at rest; the goal, usage and rewind either way. */
 export async function readStructuredAgentSessionOptions(
@@ -49,13 +50,16 @@ export async function readStructuredAgentSessionOptions(
     agent: context.deps.store.getConversation(sessionId)?.provider ?? '',
     sessionId,
     savedOnly: reader.readsWithoutModel,
-    deadline: reader.deadline
+    deadline: reader.deadline,
+    signal: reader.signal
   })
   const readCurrent = (allowJoin: boolean) =>
     context.serialize(sessionId, async () => {
+      reader.signal?.throwIfAborted()
       const session = await context.openConversation(sessionId).catch((error: unknown) => {
         throw journalOpenReadRefusal(error, context.deps.logger, sessionId)
       })
+      reader.signal?.throwIfAborted()
       const child = session?.child
       if (child && child.phase !== 'starting' && !adapter.readOptions) {
         throw new Error('structured_agent_session_options_unsupported')
@@ -71,6 +75,7 @@ export async function readStructuredAgentSessionOptions(
         child && child.phase !== 'starting'
           ? await adapter.readOptions?.({ sessionId, fence: child.fence })
           : undefined
+      reader.signal?.throwIfAborted()
       const scope = () =>
         structuredAgentSessionCatalogScopeOwned(
           context.deps,
@@ -98,9 +103,13 @@ export async function readStructuredAgentSessionOptions(
     })
   let started = await readCurrent(true)
   if (started.kind === 'pending') {
-    await started.pending.catch(() => undefined)
+    await waitForPromiseWithSignal(
+      started.pending.catch(() => undefined),
+      reader.signal
+    )
     started = await readCurrent(false)
   }
+  reader.signal?.throwIfAborted()
   const catalogScope = { records: started?.records ?? null, operation }
   const live: StructuredAgentSessionLiveOptions | null =
     started?.kind === 'live' ? started.options : null

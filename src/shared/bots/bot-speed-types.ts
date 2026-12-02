@@ -1,3 +1,5 @@
+export const BOT_SPEED_RPC_TIMEOUT_MS = 60_000
+
 export type BotSpeedMechanism = 'serviceTier' | 'fastMode' | 'unsupported'
 export type BotSpeedScope = 'both' | 'default-only' | 'home-only'
 
@@ -60,28 +62,35 @@ export type BotSpeedStatusEntry = {
   paused: boolean
   mechanism: BotSpeedMechanism
   defaultModel: string | null
-  defaultModelSource: 'bot' | 'chat-default' | 'catalog-default' | 'none'
+  defaultModelSource: 'bot' | 'agent-default' | 'chat-default' | 'catalog-default' | 'none'
   defaultSpeed: BotSpeedStateView
   supportedSpeeds: BotSpeedChoice[]
   catalogKnown: boolean
   unsupportedReason: string | null
   homeChat: BotSpeedHomeChatView | null
+  homeChatUnavailableReason?: string
 }
 
-export type BotSpeedSetOutcomeEntry = {
+export type BotSpeedFailure = {
   botId: string
   name: string
   agent: string
+  reason: string
+}
+
+export type BotSpeedSetOutcomeEntry = Omit<BotSpeedFailure, 'reason'> & {
   status: 'updated' | 'unchanged' | 'skipped' | 'failed'
   defaultChanged: boolean
   homeChatChanged: boolean
   homeChatSkippedReason?: string
   reason?: string
+  rollbackError?: string
+  uncertainScopes?: ('default' | 'homeChat')[]
   defaultSpeed: BotSpeedStateView
   homeChat: BotSpeedHomeChatView | null
 }
 
-export type BotSpeedListResult = { bots: BotSpeedStatusEntry[] }
+export type BotSpeedListResult = { bots: BotSpeedStatusEntry[]; failures?: BotSpeedFailure[] }
 
 export type BotSpeedSetResult = {
   results: BotSpeedSetOutcomeEntry[]

@@ -65,7 +65,8 @@ export async function recordStructuredAgentSessionOptionIntent(
     key: string
     value: string
   },
-  reader: StructuredAgentSessionOptionsReader = IN_PROCESS_OPTIONS_READER
+  reader: StructuredAgentSessionOptionsReader = IN_PROCESS_OPTIONS_READER,
+  beforeWrite?: () => void
 ): Promise<TurnOutcome<AgentSessionOptionResult>> {
   const { sessionId, fence } = ctx
   const record = deps.store.getRecord(sessionId)
@@ -106,8 +107,13 @@ export async function recordStructuredAgentSessionOptionIntent(
   } else {
     const picked = { sessionId, fence, ...input, models: undefined, now: ctx.now() }
     options =
-      (await deps.store.updateRecord(picked.sessionId, { kind: 'pick-option', args: picked }))
-        .options ?? {}
+      (
+        await deps.store.updateRecord(
+          picked.sessionId,
+          { kind: 'pick-option', args: picked },
+          beforeWrite
+        )
+      ).options ?? {}
   }
   ctx.publish()
   return {

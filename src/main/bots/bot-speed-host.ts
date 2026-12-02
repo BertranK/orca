@@ -1,4 +1,8 @@
-import { computeAgentSessionPayloadFingerprint } from '../../shared/agent-session/lifecycle/operations/agent-session-mutation-envelope'
+import { applyHomeChatSpeedOption } from './bot-speed-home-option'
+import type { Bot } from '../../shared/bot-types'
+import { waitForPromiseWithSignal } from '../../shared/concurrency/abort-signal-reason'
+import { runKeyedSerializedOperation } from '../../shared/concurrency/keyed-serialized-operations'
+import { errorMessage } from '../../shared/errors/error-message'
 import {
   applyBotLaunchSpeedChange,
   resolveBotSpeedRequest,
@@ -8,70 +12,64 @@ import {
   type BotSpeedSetOutcomeEntry
 } from './bot-speed-resolution'
 import type { StructuredAgentSessionHost } from '../native-chat/agent-session-wire/host/structured-agent-session-host'
-import { getStructuredAgentSessionHost } from '../native-chat/agent-session-wire/host/structured-agent-session-registry'
 import type { OrcaRuntimeService } from '../runtime/orca-runtime'
-import { readAgentSessionRecordStore } from '../runtime/orchestration/addressing/session-lineage/structured-session-lineage'
-import { mintAgentSessionOperationId } from '../runtime/orchestration/mailbox/structured-pointer/structured-pointer-operation-id'
+import {
+  readAgentSessionRecordStore,
+  resolveLineageRunningSession
+} from '../runtime/orchestration/addressing/session-lineage/structured-session-lineage'
 import {
   buildHomeChatSpeedView,
   savedSpeedOption,
+  type BotSpeedOperation,
   type InspectedBotSpeed
 } from './bot-speed-catalog'
+import { botBackgroundLaunchModel } from './bot-start-options'
 
 export {
   inspectBotSpeed,
   runWithBotSpeedCatalog,
+  type BotSpeedOperation,
   type CatalogSnapshot,
   type InspectedBotSpeed
 } from './bot-speed-catalog'
 export { botSpeedMechanism, resolveSpeedTargetBots } from './bot-speed-target'
 
-async function applyHomeChatSpeedOption(
-  host: StructuredAgentSessionHost,
-  sessionId: string,
-  key: 'serviceTier' | 'fastMode',
-  value: string
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const payloadFingerprint = computeAgentSessionPayloadFingerprint({
-    method: 'agentSession.setOption',
-    sessionId,
-    fields: { key, value }
-  })
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const expectedRuntimeFence =
-      host.deps.store.getRecord?.(sessionId)?.lease.runtimeFence ??
-      readAgentSessionRecordStore()?.getRecord(sessionId)?.currentFence ??
-      null
-    const outcome = await host.setOption(
-      { callerKey: 'cli:bot-speed', readsOptionsWithoutModel: true },
-      {
-        envelope: {
-          sessionId,
-          clientOperationId: mintAgentSessionOperationId(Date.now()),
-          expectedRuntimeFence,
-          payloadFingerprint
-        },
-        key,
-        value
-      }
-    )
-    if (outcome.ok) {
-      return { ok: true }
-    }
-    if (attempt === 0 && outcome.refusal.code === 'agent_session_checkpoint_stale') {
-      continue
-    }
-    return { ok: false, error: outcome.refusal.message }
-  }
-  return { ok: false, error: 'Failed to update active Home Chat speed.' }
+function sameLaunch(a: Bot['launch'], b: Bot['launch']): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
 }
 
-export async function applyBotSpeedChange(
+const botSpeedWrites = new Map<string, Promise<void>>()
+
+export function applyBotSpeedChange(
   runtime: OrcaRuntimeService,
   host: StructuredAgentSessionHost | null,
   inspected: InspectedBotSpeed,
   request: BotSpeedRequest,
-  scope: BotSpeedScope
+  scope: BotSpeedScope,
+  operation: BotSpeedOperation
+): Promise<BotSpeedSetOutcomeEntry> {
+  let admitted = false
+  const queued = runKeyedSerializedOperation(botSpeedWrites, inspected.bot.id, () => {
+    operation.check()
+    admitted = true
+    return applyBotSpeedChangeInOrder(runtime, host, inspected, request, scope, operation)
+  })
+  // A waiting caller can leave the queue; an admitted mutation must report how it settles.
+  return waitForPromiseWithSignal(queued, operation.signal).catch((error: unknown) => {
+    if (admitted) {
+      return queued
+    }
+    throw error
+  })
+}
+
+async function applyBotSpeedChangeInOrder(
+  runtime: OrcaRuntimeService,
+  host: StructuredAgentSessionHost | null,
+  inspected: InspectedBotSpeed,
+  request: BotSpeedRequest,
+  scope: BotSpeedScope,
+  operation: BotSpeedOperation
 ): Promise<BotSpeedSetOutcomeEntry> {
   const { bot, mechanism, entry, defaultCapability, homeCapability, homeSessionId, homeRecord } =
     inspected
@@ -96,6 +94,9 @@ export async function applyBotSpeedChange(
   }
   const applyDefault = scope !== 'home-only'
   const applyHome = scope !== 'default-only' && request.mode !== 'inherit'
+  if (applyHome && inspected.homeUnavailableReason) {
+    return outcomeEntry('failed', { reason: inspected.homeUnavailableReason })
+  }
   const defaultRes = applyDefault ? resolveBotSpeedRequest(request, defaultCapability) : null
   if (defaultRes && !defaultRes.ok) {
     return outcomeEntry('skipped', { reason: defaultRes.reason })
@@ -115,64 +116,159 @@ export async function applyBotSpeedChange(
   if (homeRes && !homeRes.ok) {
     return outcomeEntry('skipped', { reason: homeRes.reason })
   }
-  let updatedBot = bot
-  let defaultChanged = false
-  if (defaultRes?.ok) {
-    updatedBot = await runtime.bots.update(bot.id, (current) => {
-      if (current.agent !== bot.agent) {
-        return null
-      }
-      const { next, changed } = applyBotLaunchSpeedChange(current.launch, defaultRes)
-      if (!changed) {
-        return null
-      }
-      defaultChanged = true
-      return { launch: next ?? null }
-    })
+  const homePick =
+    homeRes?.ok && homeRes.value !== null && homeSessionId && homeRecord
+      ? { id: homeSessionId, record: homeRecord, key: homeRes.key, value: homeRes.value }
+      : null
+  if (homePick && !host) {
+    return outcomeEntry('failed', { reason: 'Structured session host is unavailable.' })
   }
+  const readBot = (): Bot => {
+    const current = runtime.bots.list().find((item) => item.id === bot.id)
+    if (!current) {
+      throw new Error('Bot was deleted before its speed could be updated.')
+    }
+    return current
+  }
+  const checkBot = (current: Bot): void => {
+    operation.check()
+    if (
+      current.agent !== bot.agent ||
+      current.folderWorkspaceId !== bot.folderWorkspaceId ||
+      (applyHome && current.chatSessionId !== bot.chatSessionId)
+    ) {
+      throw new Error('Bot setup changed while its speed was being validated. Retry the command.')
+    }
+  }
+  const readHome = () => {
+    const store = readAgentSessionRecordStore()
+    const running = bot.chatSessionId && resolveLineageRunningSession(store, bot.chatSessionId)
+    if (
+      !running ||
+      running.kind !== 'here' ||
+      running.sessionId !== homeSessionId ||
+      running.record.provider !== bot.agent
+    ) {
+      throw new Error('The active Home Chat changed while its speed was being validated.')
+    }
+    return running.record
+  }
+  const checkHome = (): void => {
+    if (homePick) {
+      const current = readHome()
+      if (
+        current.options?.model !== homePick.record.options?.model ||
+        current.options?.[homePick.key] !== homePick.record.options?.[homePick.key]
+      ) {
+        throw new Error('Home Chat options changed while its speed was being validated.')
+      }
+    }
+  }
+  const checkDefault = (): void => {
+    operation.check()
+    if (inspected.defaultCatalogCurrent?.() === false) {
+      throw new Error('The bot launch catalog changed while its speed was being validated.')
+    }
+  }
+  let updatedBot = bot
+  let defaultWrite: { before: Bot['launch']; after: Bot['launch'] } | undefined
+  let latestHomeRecord = homeRecord
+  let homeWriteStarted = false
+  let homeChatChanged = false
+  let reason: string | undefined
+  let rollbackError: string | undefined
+  const uncertainScopes: NonNullable<BotSpeedSetOutcomeEntry['uncertainScopes']> = []
+  try {
+    checkBot(readBot())
+    checkHome()
+    if (defaultRes?.ok) {
+      updatedBot = await runtime.bots.update(
+        bot.id,
+        (current) => {
+          checkBot(current)
+          const model = botBackgroundLaunchModel(
+            () => runtime.requireStore().getSettings(),
+            current
+          )
+          if (model !== inspected.backgroundModel) {
+            throw new Error('The bot launch model changed while its speed was being validated.')
+          }
+          const { next, changed } = applyBotLaunchSpeedChange(current.launch, defaultRes)
+          if (!changed) {
+            return null
+          }
+          defaultWrite = { before: current.launch, after: next }
+          return { launch: next ?? null }
+        },
+        checkDefault
+      )
+    }
+    if (homePick && host && homePick.record.options?.[homePick.key] !== homePick.value) {
+      await applyHomeChatSpeedOption(host, homePick.id, homePick.key, homePick.value, () => {
+        checkBot(readBot())
+        checkHome()
+        homeWriteStarted = true
+      })
+      homeChatChanged = true
+      latestHomeRecord = {
+        ...homePick.record,
+        options: { ...homePick.record.options, [homePick.key]: homePick.value }
+      }
+    } else {
+      checkHome()
+    }
+  } catch (error) {
+    reason = errorMessage(error)
+    if (homeWriteStarted && homePick) {
+      try {
+        latestHomeRecord = readHome()
+        homeChatChanged = latestHomeRecord.options?.[homePick.key] === homePick.value
+      } catch {
+        latestHomeRecord = null
+        uncertainScopes.push('homeChat')
+      }
+    }
+    if (defaultWrite && !homeChatChanged) {
+      const { before, after } = defaultWrite
+      try {
+        updatedBot = readBot()
+        if (!sameLaunch(updatedBot.launch, before)) {
+          operation.check()
+          updatedBot = await runtime.bots.update(
+            bot.id,
+            (current) => {
+              if (current.agent !== bot.agent || !sameLaunch(current.launch, after)) {
+                throw new Error('Bot defaults changed concurrently.')
+              }
+              return { launch: before ?? null }
+            },
+            operation.check
+          )
+        }
+      } catch (rollback) {
+        rollbackError = errorMessage(rollback)
+        try {
+          updatedBot = readBot()
+        } catch {
+          uncertainScopes.push('default')
+        }
+      }
+    }
+  }
+  const defaultChanged =
+    defaultWrite !== undefined && !sameLaunch(updatedBot.launch, defaultWrite.before)
   const nextDefaultSpeed = summarizeBotSpeedState({
     agent: updatedBot.agent,
     mechanism,
     saved: savedSpeedOption(updatedBot.launch?.options, mechanism),
     capability: defaultCapability
   })
-  let homeChatChanged = false
-  let homeChatSkippedReason: string | undefined
-  if (applyHome) {
-    if (!homeSessionId || !homeRecord) {
-      homeChatSkippedReason = 'No active Home Chat yet; saved default will apply when started.'
-    } else if (!inspected.homeMatchesAgent) {
-      homeChatSkippedReason = 'Active Home Chat runs another agent and will reset on next use.'
-    } else if (homeRes?.ok && homeRes.value !== null) {
-      if (homeRecord.options?.[homeRes.key] !== homeRes.value) {
-        const activeHost = host ?? getStructuredAgentSessionHost()
-        if (!activeHost) {
-          return outcomeEntry('failed', {
-            defaultChanged,
-            reason: 'Structured session host is unavailable.',
-            defaultSpeed: nextDefaultSpeed
-          })
-        }
-        const applied = await applyHomeChatSpeedOption(
-          activeHost,
-          homeSessionId,
-          homeRes.key,
-          homeRes.value
-        )
-        if (!applied.ok) {
-          return outcomeEntry('failed', {
-            defaultChanged,
-            reason: applied.error,
-            defaultSpeed: nextDefaultSpeed
-          })
-        }
-        homeChatChanged = true
-      }
-    }
-  }
-  const latestHomeRecord = homeSessionId
-    ? (readAgentSessionRecordStore()?.getRecord(homeSessionId) ?? homeRecord)
-    : null
+  const homeChatSkippedReason =
+    !applyHome || homeRes
+      ? undefined
+      : !homeSessionId
+        ? 'No active Home Chat yet; saved default will apply when started.'
+        : 'Active Home Chat runs another agent and will reset on next use.'
   const nextHome =
     latestHomeRecord && homeSessionId && inspected.homeMatchesAgent
       ? buildHomeChatSpeedView({
@@ -180,19 +276,20 @@ export async function applyBotSpeedChange(
           mechanism,
           homeSessionId,
           homeRecord: latestHomeRecord,
-          homeOptions: inspected.homeOptions,
-          catalog: {
-            models: inspected.models,
-            known: inspected.catalogKnown,
-            ...(inspected.fastModeSupport ? { fastModeSupport: inspected.fastModeSupport } : {})
-          }
+          homeOptions: inspected.homeOptions
         }).view
-      : entry.homeChat
-  return outcomeEntry(defaultChanged || homeChatChanged ? 'updated' : 'unchanged', {
-    defaultChanged,
-    homeChatChanged,
-    ...(homeChatSkippedReason ? { homeChatSkippedReason } : {}),
-    defaultSpeed: nextDefaultSpeed,
-    homeChat: nextHome
-  })
+      : null
+  return outcomeEntry(
+    reason !== undefined ? 'failed' : defaultChanged || homeChatChanged ? 'updated' : 'unchanged',
+    {
+      defaultChanged,
+      homeChatChanged,
+      ...(homeChatSkippedReason ? { homeChatSkippedReason } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(rollbackError ? { rollbackError } : {}),
+      ...(uncertainScopes.length ? { uncertainScopes } : {}),
+      defaultSpeed: nextDefaultSpeed,
+      homeChat: nextHome
+    }
+  )
 }

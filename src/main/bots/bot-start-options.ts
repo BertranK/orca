@@ -2,6 +2,7 @@
 import type { Bot } from '../../shared/bot-types'
 import { botLaunchSeedOptions } from '../../shared/bots/bot-launch'
 import { explicitStructuredLaunchSeedOptions } from '../../shared/native-chat/input/session-options/native-chat-session-option-defaults'
+import { supportedStructuredSeedOptions } from '../runtime/agent-session/installation/structured-agent-runtime-metadata'
 
 type LaunchSettings = Parameters<typeof explicitStructuredLaunchSeedOptions>[0]
 
@@ -21,8 +22,12 @@ export function botStartOptions(
   if (!background || own?.model) {
     return own ?? {}
   }
-  return {
-    ...explicitStructuredLaunchSeedOptions(settings(), bot.agent),
-    ...own
-  }
+  return { ...explicitStructuredLaunchSeedOptions(settings(), bot.agent), ...own }
+}
+
+export function botBackgroundLaunchModel(
+  settings: () => LaunchSettings,
+  bot: Bot
+): string | undefined {
+  return supportedStructuredSeedOptions(bot.agent, botStartOptions(settings, bot, true)).model
 }

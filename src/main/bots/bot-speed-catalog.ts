@@ -2,6 +2,7 @@ import type { AgentSessionModelCatalogResult } from '../../shared/agent-session/
 import type { AgentSessionOptionsResult } from '../../shared/agent-session/options/protocol/agent-session-options-result'
 import type { AgentSessionConversationView } from '../../shared/agent-session/lifecycle/leases/agent-session-conversation-view'
 import type { Bot } from '../../shared/bot-types'
+import { waitForPromiseWithSignal } from '../../shared/concurrency/abort-signal-reason'
 import {
   describeBotSpeedCapability,
   summarizeBotSpeedState,
@@ -10,7 +11,6 @@ import {
   type BotSpeedMechanism,
   type BotSpeedStatusEntry
 } from './bot-speed-resolution'
-import { structuredLaunchSeedOptions } from '../../shared/native-chat/input/session-options/native-chat-session-option-defaults'
 import { AGENT_MODEL_CATALOG_PICKER_WAIT_MS } from '../native-chat/agent-model-catalog/agent-model-catalog-listing-waiters'
 import type { StructuredAgentSessionHost } from '../native-chat/agent-session-wire/host/structured-agent-session-host'
 import { getStructuredAgentSessionHost } from '../native-chat/agent-session-wire/host/structured-agent-session-registry'
@@ -20,12 +20,14 @@ import {
   resolveLineageRunningSession
 } from '../runtime/orchestration/addressing/session-lineage/structured-session-lineage'
 import { botHomeFolder } from './bot-home'
+import { botBackgroundLaunchModel } from './bot-start-options'
 import { botSpeedMechanism } from './bot-speed-target'
 
 export type CatalogSnapshot = {
   models: AgentSessionOptionsResult['models']
   known: boolean
   fastModeSupport?: AgentSessionOptionsResult['fastModeSupport']
+  current?: () => boolean
 }
 
 export type InspectedBotSpeed = {
@@ -38,48 +40,65 @@ export type InspectedBotSpeed = {
   homeRecord: AgentSessionConversationView | null
   homeMatchesAgent: boolean
   homeOptions: AgentSessionOptionsResult | null
-  models: AgentSessionOptionsResult['models']
-  catalogKnown: boolean
-  fastModeSupport?: AgentSessionOptionsResult['fastModeSupport']
+  homeUnavailableReason: string | null
+  backgroundModel: string | undefined
+  defaultCatalogCurrent?: () => boolean
 }
+
+export type BotSpeedOperation = {
+  signal: AbortSignal
+  deadline: number
+  check: () => void
+}
+
+const UNKNOWN_CATALOG: CatalogSnapshot = { models: [], known: false }
+const UNSUPPORTED_CATALOG: CatalogSnapshot = { models: [], known: true }
 
 async function readBotCatalogSnapshot(
   runtime: OrcaRuntimeService,
   host: StructuredAgentSessionHost | null,
   bot: Bot,
   cache: Map<string, Promise<CatalogSnapshot>>,
-  deadline: number,
+  operation: BotSpeedOperation,
+  selectedModel: string | undefined,
   waitForCatalog: boolean
 ): Promise<CatalogSnapshot> {
   const workspacePath = botHomeFolder(bot)
-  const key = `${bot.agent}\0${workspacePath}`
+  const key = JSON.stringify([bot.agent, workspacePath, selectedModel])
   const existing = cache.get(key)
   if (existing) {
     return existing
   }
   const task = (async (): Promise<CatalogSnapshot> => {
-    const catalog =
-      host?.deps.modelCatalog ?? (await runtime.structuredAgentModelCatalog().catch(() => null))
+    operation.check()
+    const catalog = host?.deps.modelCatalog ?? (await runtime.structuredAgentModelCatalog())
+    operation.check()
     if (!catalog) {
-      return { models: [], known: false }
+      return UNKNOWN_CATALOG
     }
-    const readSafe = (
-      opts: Partial<Parameters<typeof catalog.read>[0]>
-    ): Promise<AgentSessionModelCatalogResult> =>
-      catalog.read({ agent: bot.agent, ...opts }).catch(() => ({ origin: 'unknown' }))
-    let res = await readSafe({ workspacePath, savedOnly: true })
+    // A recordless read resolves the new chat's account and this bot folder's provider config.
+    const params = { agent: bot.agent, workspacePath, selectedModel }
+    const deadline = Math.min(operation.deadline, Date.now() + AGENT_MODEL_CATALOG_PICKER_WAIT_MS)
+    const readOperation = catalog.captureRead({ ...params, deadline, signal: operation.signal })
+    const saved = { ...params, savedOnly: true, operation: readOperation }
+    let res: AgentSessionModelCatalogResult = await catalog.prepareSaved(saved)
+    operation.check()
     if (res.origin === 'unknown' && waitForCatalog) {
-      res = await readSafe({ workspacePath, waitForListing: true, deadline })
+      res = await catalog.read({
+        ...params,
+        waitForListing: true,
+        deadline,
+        operation: readOperation
+      })
     }
+    operation.check()
     if (res.origin === 'unknown') {
-      res = await readSafe({ savedOnly: true })
-    }
-    if (res.origin === 'unknown') {
-      return { models: [], known: false }
+      return UNKNOWN_CATALOG
     }
     return {
       models: res.models,
       known: true,
+      current: () => readOperation.current({ ignoreDeadline: true }),
       ...(res.fastModeSupport ? { fastModeSupport: res.fastModeSupport } : {})
     }
   })()
@@ -100,18 +119,10 @@ export function buildHomeChatSpeedView(input: {
   homeSessionId: string
   homeRecord: AgentSessionConversationView
   homeOptions: AgentSessionOptionsResult | null
-  catalog: CatalogSnapshot
 }): { view: BotSpeedHomeChatView; capability: BotSpeedCapability } {
-  const { bot, mechanism, homeSessionId, homeRecord, homeOptions, catalog } = input
-  const models =
-    homeOptions?.models.length && homeOptions.modelsKnown !== false
-      ? homeOptions.models
-      : catalog.models.length > 0
-        ? catalog.models
-        : (homeOptions?.models ?? [])
-  const catalogKnown =
-    (homeOptions?.models.length && homeOptions.modelsKnown !== false) || catalog.known
-  const fastModeSupport = homeOptions?.fastModeSupport ?? catalog.fastModeSupport
+  const { bot, mechanism, homeSessionId, homeRecord, homeOptions } = input
+  const models = homeOptions?.modelsKnown === false ? [] : (homeOptions?.models ?? [])
+  const catalogKnown = homeOptions?.modelsKnown ?? models.length > 0
   const savedModel = homeRecord.options?.model
   const reportedModel = homeOptions?.current.model || undefined
   const catalogDefault = models.find((entry) => entry.isDefault)?.id
@@ -129,7 +140,7 @@ export function buildHomeChatSpeedView(input: {
     model,
     models,
     catalogKnown,
-    fastModeSupport
+    fastModeSupport: homeOptions?.fastModeSupport
   })
   const reported =
     mechanism === 'serviceTier'
@@ -163,49 +174,62 @@ export async function inspectBotSpeed(
   host: StructuredAgentSessionHost | null,
   bot: Bot,
   cache: Map<string, Promise<CatalogSnapshot>>,
-  deadline: number,
-  waitForCatalog: boolean
+  operation: BotSpeedOperation,
+  waitForCatalog: boolean,
+  includeHome = true
 ): Promise<InspectedBotSpeed> {
+  operation.check()
   const mechanism = botSpeedMechanism(bot.agent)
   const store = readAgentSessionRecordStore()
-  const running = bot.chatSessionId ? resolveLineageRunningSession(store, bot.chatSessionId) : null
+  const running =
+    includeHome && bot.chatSessionId ? resolveLineageRunningSession(store, bot.chatSessionId) : null
   const homeRecord = running?.kind === 'here' ? running.record : null
   const homeSessionId = homeRecord?.sessionId ?? null
   const homeMatchesAgent = homeRecord?.provider === bot.agent
-  const homeOptions =
-    mechanism !== 'unsupported' && host && homeSessionId && homeMatchesAgent
-      ? await host.readOptions(homeSessionId, { readsWithoutModel: true }).catch(() => null)
-      : null
-  const catalog =
+  const homeUnavailableReason =
+    running?.kind === 'unverifiable'
+      ? running.reason
+      : running?.kind === 'other-host'
+        ? 'The active Home Chat is on another host.'
+        : null
+  const backgroundModel =
     mechanism === 'unsupported'
-      ? { models: [], known: true }
-      : homeOptions?.models.length && homeOptions.modelsKnown !== false
-        ? {
-            models: homeOptions.models,
-            known: true,
-            ...(homeOptions.fastModeSupport ? { fastModeSupport: homeOptions.fastModeSupport } : {})
-          }
-        : await readBotCatalogSnapshot(runtime, host, bot, cache, deadline, waitForCatalog)
-  let settings: ReturnType<OrcaRuntimeService['requireStore']> extends {
-    getSettings: () => infer S
-  }
-    ? S | undefined
-    : never
-  try {
-    settings = runtime.requireStore().getSettings()
-  } catch {
-    settings = undefined
-  }
-  const seedModel = structuredLaunchSeedOptions(settings, bot.agent)?.model
+      ? undefined
+      : botBackgroundLaunchModel(() => runtime.requireStore().getSettings(), bot)
+  const [homeOptions, catalog] = await waitForPromiseWithSignal(
+    Promise.all([
+      mechanism !== 'unsupported' && host && homeSessionId && homeMatchesAgent
+        ? host.readOptions(homeSessionId, {
+            readsWithoutModel: true,
+            deadline: operation.deadline,
+            signal: operation.signal
+          })
+        : null,
+      mechanism === 'unsupported'
+        ? UNSUPPORTED_CATALOG
+        : readBotCatalogSnapshot(
+            runtime,
+            host,
+            bot,
+            cache,
+            operation,
+            backgroundModel,
+            waitForCatalog
+          )
+    ]),
+    operation.signal
+  )
+  operation.check()
   const catalogDefault = catalog.models.find((entry) => entry.isDefault)?.id
-  const defaultModel = bot.launch?.model ?? seedModel ?? catalogDefault ?? null
-  const defaultModelSource = bot.launch?.model
-    ? 'bot'
-    : seedModel
-      ? 'chat-default'
-      : catalogDefault
-        ? 'catalog-default'
-        : 'none'
+  const defaultModel = backgroundModel ?? catalogDefault ?? null
+  const defaultModelSource =
+    backgroundModel && (bot.launch?.model || bot.launch?.options?.model)
+      ? 'bot'
+      : backgroundModel
+        ? 'agent-default'
+        : catalogDefault
+          ? 'catalog-default'
+          : 'none'
   const defaultCapability = describeBotSpeedCapability({
     agent: bot.agent,
     mechanism,
@@ -222,7 +246,7 @@ export async function inspectBotSpeed(
   })
   const home =
     homeRecord && homeSessionId && homeMatchesAgent
-      ? buildHomeChatSpeedView({ bot, mechanism, homeSessionId, homeRecord, homeOptions, catalog })
+      ? buildHomeChatSpeedView({ bot, mechanism, homeSessionId, homeRecord, homeOptions })
       : null
   return {
     bot,
@@ -233,9 +257,9 @@ export async function inspectBotSpeed(
     homeRecord,
     homeMatchesAgent,
     homeOptions,
-    models: catalog.models,
-    catalogKnown: catalog.known,
-    fastModeSupport: catalog.fastModeSupport,
+    homeUnavailableReason,
+    backgroundModel,
+    defaultCatalogCurrent: catalog.current,
     entry: {
       botId: bot.id,
       name: bot.name,
@@ -248,15 +272,22 @@ export async function inspectBotSpeed(
       supportedSpeeds: defaultCapability.choices,
       catalogKnown: defaultCapability.known,
       unsupportedReason: defaultCapability.unsupportedReason,
-      homeChat: home?.view ?? null
+      homeChat: home?.view ?? null,
+      ...(homeUnavailableReason ? { homeChatUnavailableReason: homeUnavailableReason } : {})
     }
   }
 }
 
 export async function runWithBotSpeedCatalog<T>(
   runtime: OrcaRuntimeService,
-  work: (host: StructuredAgentSessionHost | null, deadline: number) => Promise<T>
+  operation: BotSpeedOperation,
+  work: (host: StructuredAgentSessionHost | null) => Promise<T>
 ): Promise<T> {
-  await runtime.ensureStructuredAgentSessionHost().catch(() => undefined)
-  return work(getStructuredAgentSessionHost(), Date.now() + AGENT_MODEL_CATALOG_PICKER_WAIT_MS)
+  try {
+    operation.check()
+    await waitForPromiseWithSignal(runtime.ensureStructuredAgentSessionHost(), operation.signal)
+  } catch {
+    // Recordless catalogs can still serve bots that have no Home Chat to update.
+  }
+  return work(getStructuredAgentSessionHost())
 }

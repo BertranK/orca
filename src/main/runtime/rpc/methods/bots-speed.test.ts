@@ -5,6 +5,7 @@ import type { AgentSessionModelCatalogResult } from '../../../../shared/agent-se
 import { agentSessionConversationView } from '../../../../shared/agent-session/lifecycle/leases/agent-session-conversation-view'
 import type { AgentSessionRecord } from '../../../../shared/agent-session/lifecycle/agent-session-record'
 import type { Bot } from '../../../../shared/bot-types'
+import type { GlobalSettings } from '../../../../shared/settings/global-settings-types'
 import { applyBotUpdates } from '../../../../shared/rpc-contract/bots-params'
 import { setStructuredAgentSessionHost } from '../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
 import type { OrcaRuntimeService } from '../../orca-runtime'
@@ -125,6 +126,7 @@ function createHarness(
   initialRecords: AgentSessionRecord[],
   lookSessions = new Set<string>()
 ) {
+  const settings: Partial<GlobalSettings> = {}
   const bots = new Map(initialBots.map((bot) => [bot.id, bot]))
   const records = new Map(initialRecords.map((rec) => [rec.sessionId, rec]))
   const setOptionCalls: {
@@ -145,15 +147,22 @@ function createHarness(
         listConversations: () => [...records.values()].map(agentSessionConversationView)
       },
       modelCatalog: {
-        read: async ({ agent }: { agent: string }): Promise<AgentSessionModelCatalogResult> =>
-          agent === 'codex'
-            ? CODEX_MODELS
-            : agent === 'claude'
-              ? CLAUDE_MODELS
-              : { origin: 'unknown' }
+        captureRead: ({ deadline }: { deadline: number }) => {
+          const controller = new AbortController()
+          return { deadline, controller, signal: controller.signal, current: () => true }
+        },
+        prepareSaved: vi.fn(
+          async ({ agent }: { agent: string }): Promise<AgentSessionModelCatalogResult> =>
+            agent === 'codex'
+              ? CODEX_MODELS
+              : agent === 'claude'
+                ? CLAUDE_MODELS
+                : { origin: 'unknown' }
+        ),
+        read: vi.fn(async (): Promise<AgentSessionModelCatalogResult> => ({ origin: 'unknown' }))
       }
     },
-    readOptions: async (sessionId: string) => {
+    readOptions: vi.fn(async (sessionId: string) => {
       const rec = records.get(sessionId)
       const base = rec?.provider === 'codex' ? CODEX_MODELS : CLAUDE_MODELS
       return {
@@ -163,7 +172,7 @@ function createHarness(
           ...(rec?.options?.serviceTier ? { serviceTier: rec.options.serviceTier } : {})
         }
       }
-    },
+    }),
     setOption: vi.fn(
       async (
         _caller: unknown,
@@ -171,8 +180,10 @@ function createHarness(
           envelope: { sessionId: string; expectedRuntimeFence: number | null }
           key: string
           value: string
-        }
+        },
+        beforeWrite?: () => void
       ) => {
+        beforeWrite?.()
         const rec = records.get(params.envelope.sessionId)
         if (!rec) {
           return {
@@ -208,19 +219,26 @@ function createHarness(
     bots: {
       assertEnabled: () => {},
       list: () => [...bots.values()],
-      update: async (botId: string, edit: Parameters<OrcaRuntimeService['bots']['update']>[1]) => {
-        const current = bots.get(botId)
-        if (!current) {
-          throw new Error(`Missing test bot ${botId}`)
+      update: vi.fn(
+        async (
+          botId: string,
+          edit: Parameters<OrcaRuntimeService['bots']['update']>[1],
+          beforeWrite?: () => void
+        ) => {
+          beforeWrite?.()
+          const current = bots.get(botId)
+          if (!current) {
+            throw new Error(`Missing test bot ${botId}`)
+          }
+          const updates = typeof edit === 'function' ? edit(current) : edit
+          if (updates === null) {
+            return current
+          }
+          const next = applyBotUpdates(current, updates)
+          bots.set(botId, next)
+          return next
         }
-        const updates = typeof edit === 'function' ? edit(current) : edit
-        if (updates === null) {
-          return current
-        }
-        const next = applyBotUpdates(current, updates)
-        bots.set(botId, next)
-        return next
-      }
+      )
     },
     lookAround: {
       botOfLook: (sessionId: string) => (lookSessions.has(sessionId) ? 'b1' : null),
@@ -228,19 +246,25 @@ function createHarness(
     },
     ensureStructuredAgentSessionHost: async () => undefined,
     structuredAgentModelCatalog: async () => host.deps.modelCatalog,
-    requireStore: () => ({ getSettings: () => ({}) })
+    requireStore: () => ({ getSettings: () => settings })
   }
   // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: test harness supplies runtime members exercised by bots.speed RPCs.
   const runtime = runtimeStub as unknown as OrcaRuntimeService
 
   const dispatcher = new RpcDispatcher({ runtime, methods: BOT_SPEED_METHODS })
-  const call = (method: string, params?: unknown) =>
+  const call = (method: string, params?: unknown, signal?: AbortSignal, pairedDeviceId?: string) =>
     dispatcher.dispatch(
       { id: '1', authToken: 'local', method, params },
-      { caller: { kind: 'desktop' } }
+      {
+        caller: pairedDeviceId
+          ? { kind: 'paired-device', deviceId: pairedDeviceId }
+          : { kind: 'desktop' },
+        signal,
+        pairedDeviceId
+      }
     )
 
-  return { bots, records, setOptionCalls, call }
+  return { bots, records, setOptionCalls, call, host, settings, update: runtimeStub.bots.update }
 }
 
 beforeEach(() => {
@@ -258,9 +282,245 @@ beforeEach(() => {
 afterEach(() => {
   setStructuredAgentSessionHost(null)
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 describe('bots.speed RPC methods', () => {
+  const linkedBot = makeBot({
+    id: 'linked',
+    name: 'Scout',
+    agent: 'codex',
+    folder: 'scout',
+    chatSessionId: 'orca_session_id:scout-home',
+    launch: { model: 'gpt-6.2-sol', options: { effort: 'high' } }
+  })
+  const scoutHome = () =>
+    makeRecord('orca_session_id:scout-home', 'codex', 'old-account', { model: 'gpt-6.2-sol' })
+  const peerBot = makeBot({ id: 'peer', name: 'Peer', agent: 'codex', folder: 'peer' })
+
+  it('keeps a linked bot default unchanged when its Home Chat host is unavailable', async () => {
+    const harness = createHarness([linkedBot], [scoutHome()])
+    setStructuredAgentSessionHost(null)
+
+    const reply = await harness.call('bots.speed.set', { all: true, mode: 'on' })
+
+    expect(reply).toMatchObject({
+      ok: true,
+      result: { results: [{ status: 'failed', defaultChanged: false, homeChatChanged: false }] }
+    })
+    expect(harness.bots.get('linked')?.launch).toEqual(linkedBot.launch)
+  })
+
+  it('restores a refused bot default, reporting the saved speed if rollback fails', async () => {
+    const harness = createHarness([linkedBot], [scoutHome()])
+    const refusal = {
+      ok: false,
+      refusal: { code: 'agent_session_operation_invalid', message: 'Pick refused' }
+    }
+    harness.host.setOption.mockResolvedValue(refusal)
+    const params = { all: true, mode: 'on' }
+
+    const rolledBack = await harness.call('bots.speed.set', params)
+    expect(rolledBack).toMatchObject({
+      ok: true,
+      result: {
+        results: [
+          {
+            status: 'failed',
+            reason: 'Pick refused',
+            defaultChanged: false,
+            homeChatChanged: false
+          }
+        ]
+      }
+    })
+    expect(harness.bots.get('linked')?.launch).toEqual(linkedBot.launch)
+
+    harness.update.mockImplementationOnce(harness.update.getMockImplementation()!)
+    harness.update.mockRejectedValueOnce(new Error('Store unavailable'))
+    const partial = await harness.call('bots.speed.set', params)
+    expect(partial).toMatchObject({
+      ok: true,
+      result: {
+        results: [
+          {
+            status: 'failed',
+            defaultChanged: true,
+            homeChatChanged: false,
+            rollbackError: 'Store unavailable',
+            defaultSpeed: { saved: 'priority' }
+          }
+        ]
+      }
+    })
+    expect(harness.bots.get('linked')?.launch?.options?.serviceTier).toBe('priority')
+  })
+
+  it('uses the launch account catalog and agent default independently of remembered and Home Chat models', async () => {
+    const harness = createHarness([{ ...linkedBot, launch: undefined }], [scoutHome()])
+    harness.settings.nativeChatSessionOptions = {
+      codex: { model: 'gpt-6.2-sol', valuesByModel: {} }
+    }
+    harness.settings.agentLaunchChoices = { codex: { model: 'gpt-6.1-standard' } }
+    // The same model has Fast in the Home Chat account and no Fast in the new launch account.
+    harness.host.deps.modelCatalog.prepareSaved.mockResolvedValue({
+      origin: 'probe',
+      fetchedAt: 1,
+      models: [
+        { id: 'gpt-6.2-sol', label: 'Sol', isDefault: false, efforts: [], serviceTiers: [] },
+        {
+          id: 'gpt-6.1-standard',
+          label: 'Standard',
+          isDefault: true,
+          efforts: [],
+          serviceTiers: []
+        }
+      ]
+    })
+    const listed = await harness.call('bots.speed.list', { all: true })
+    expect(listed).toMatchObject({
+      ok: true,
+      result: {
+        bots: [
+          {
+            defaultModel: 'gpt-6.1-standard',
+            defaultModelSource: 'agent-default',
+            homeChat: {
+              model: 'gpt-6.2-sol',
+              supportedSpeeds: expect.arrayContaining([
+                { value: 'priority', label: 'Fast', fast: true }
+              ])
+            }
+          }
+        ]
+      }
+    })
+    harness.settings.agentLaunchChoices = {}
+    const intrinsic = await harness.call('bots.speed.list', { all: true })
+    expect(intrinsic).toMatchObject({
+      ok: true,
+      result: {
+        bots: [{ defaultModel: 'gpt-6.1-standard', defaultModelSource: 'catalog-default' }]
+      }
+    })
+
+    const combined = await harness.call('bots.speed.set', { all: true, mode: 'on' })
+    expect(combined).toMatchObject({ ok: false, error: { code: 'invalid_argument' } })
+    const home = await harness.call('bots.speed.set', { all: true, mode: 'on', scope: 'home-only' })
+    expect(home).toMatchObject({
+      ok: true,
+      result: { results: [{ status: 'updated', homeChatChanged: true }] }
+    })
+    expect(harness.bots.get('linked')?.launch).toBeUndefined()
+  })
+
+  it.each(['catalog', 'session', 'storage', 'deleted'])(
+    'continues a batch after a per-bot %s failure',
+    async (failure) => {
+      const harness = createHarness([linkedBot, peerBot], [scoutHome()])
+      if (failure === 'catalog') {
+        harness.host.deps.modelCatalog.prepareSaved.mockRejectedValueOnce(
+          new Error('Catalog unavailable')
+        )
+      } else if (failure === 'session') {
+        harness.host.readOptions.mockRejectedValueOnce(new Error('Session unavailable'))
+      } else if (failure === 'storage') {
+        harness.update.mockRejectedValueOnce(new Error('Storage unavailable'))
+      } else {
+        // Delete after the request snapshots its roster.
+        const load = harness.host.deps.modelCatalog.prepareSaved.getMockImplementation()!
+        harness.host.deps.modelCatalog.prepareSaved.mockImplementationOnce((params) => {
+          harness.bots.delete('linked')
+          return load(params)
+        })
+      }
+
+      const reply = await harness.call('bots.speed.set', { all: true, mode: 'on' })
+
+      expect(reply).toMatchObject({
+        ok: true,
+        result: {
+          results: [
+            { botId: 'linked', status: 'failed', defaultChanged: false, homeChatChanged: false },
+            { botId: 'peer', status: 'updated', defaultChanged: true }
+          ],
+          summary: { updated: 1, failed: 1 }
+        }
+      })
+      expect(harness.bots.get('peer')?.launch?.options?.serviceTier).toBe('priority')
+    }
+  )
+
+  it('expires catalog reads and rejects subsequent writes at the client deadline', async () => {
+    vi.useFakeTimers()
+    const harness = createHarness([linkedBot, peerBot], [scoutHome()])
+    const catalog = Promise.withResolvers<AgentSessionModelCatalogResult>()
+    harness.host.deps.modelCatalog.prepareSaved.mockReturnValueOnce(catalog.promise)
+    const reply = harness.call('bots.speed.set', { all: true, mode: 'on' })
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await reply).toMatchObject({
+      ok: true,
+      result: {
+        summary: { updated: 0, failed: 2 },
+        results: [
+          { reason: 'Bot speed request timed out.' },
+          { reason: 'Bot speed request timed out.' }
+        ]
+      }
+    })
+    catalog.resolve(CODEX_MODELS)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.bots.get('linked')?.launch).toEqual(linkedBot.launch)
+    expect(harness.bots.get('peer')?.launch).toBeUndefined()
+  })
+
+  it('settles an in-flight Home Chat change on disconnect and starts no subsequent bot writes', async () => {
+    const harness = createHarness([linkedBot, peerBot], [scoutHome()])
+    const stop = new AbortController()
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const write = harness.host.setOption.getMockImplementation()!
+    harness.host.setOption.mockImplementationOnce(async (caller, params, check) => {
+      check?.()
+      entered.resolve()
+      await release.promise
+      return write(caller, params)
+    })
+    const reply = harness.call('bots.speed.set', { all: true, mode: 'on' }, stop.signal)
+    await entered.promise
+    stop.abort(new Error('Disconnected'))
+    release.resolve()
+
+    expect(await reply).toMatchObject({
+      ok: true,
+      result: {
+        results: [
+          { botId: 'linked', status: 'updated', defaultChanged: true, homeChatChanged: true },
+          { botId: 'peer', status: 'failed', reason: 'Disconnected' }
+        ]
+      }
+    })
+    expect(harness.records.get('orca_session_id:scout-home')?.options?.serviceTier).toBe('priority')
+    expect(harness.bots.get('peer')?.launch).toBeUndefined()
+  })
+
+  it('requires an explicit target for paired callers even when they supply a local session id', async () => {
+    const harness = createHarness([linkedBot], [scoutHome()])
+    const params = { callerSessionId: 'orca_session_id:scout-home', mode: 'on' }
+    expect(await harness.call('bots.speed.set', params, undefined, 'phone')).toMatchObject({
+      ok: false,
+      error: { code: 'invalid_argument', message: expect.stringContaining('Specify --bot') }
+    })
+    const explicit = await harness.call(
+      'bots.speed.set',
+      { ...params, bot: 'Scout' },
+      undefined,
+      'phone'
+    )
+    expect(explicit).toMatchObject({ ok: true, result: { summary: { updated: 1 } } })
+  })
+
   it('bulk toggles Codex bots on and off, updates active Home Chats via /clear lineage, and leaves non-Codex bots untouched', async () => {
     const harness = createHarness(
       [

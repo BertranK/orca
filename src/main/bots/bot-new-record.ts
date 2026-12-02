@@ -6,6 +6,9 @@ import type { BotImportedFrom } from '../../shared/bots/bot-import'
 import { LOCAL_EXECUTION_HOST_ID } from '../../shared/execution-host/execution-host'
 import type { BotCreateParams } from '../../shared/rpc-contract/bots-params'
 
+/** Where a new bot came from, kept on its record. */
+export type BotOrigin = Partial<Pick<Bot, 'sharedFrom' | 'templateId'>>
+
 /** What a new bot keeps of the import it was made by; the reply itself goes in its home. */
 function importedFrom({
   reply,
