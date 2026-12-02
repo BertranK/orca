@@ -71,6 +71,8 @@ export type AgentModelCatalogReadParams = {
   /** Original explicit operation budget, shared with compatibility saved-scope continuation. */
   deadline?: number
   signal?: AbortSignal
+  /** Account already resolved for an in-process create before its record exists. */
+  launchAccountHome?: AgentSessionAccountHome
   sessionId?: string
   /** Capability observation only; never changes the chat's selected input. */
   selectedModel?: string

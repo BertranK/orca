@@ -808,8 +808,9 @@ it('returns within the deadline under reader contention and propagates abort int
     }
     return new Promise(() => {})
   })
+  // Leave time for the initial disk reads; this case asserts the verdict when later reads stall.
   const timedOut = resultOf<AgentWaitResult>(
-    await dispatch('agent.wait', { requestId: REQUEST_A, timeoutMs: 120 })
+    await dispatch('agent.wait', { requestId: REQUEST_A, timeoutMs: 1_000 })
   )
   expect(timedOut).toMatchObject({ status: 'timed_out', stage: 'turn_running' })
   expect(readCalls).toBe(1)

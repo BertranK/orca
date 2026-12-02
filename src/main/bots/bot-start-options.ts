@@ -31,3 +31,15 @@ export function botBackgroundLaunchModel(
 ): string | undefined {
   return supportedStructuredSeedOptions(bot.agent, botStartOptions(settings, bot, true)).model
 }
+
+export function inheritedManualBotSpeed(
+  options: Readonly<Record<string, string>>
+): 'serviceTier' | 'fastMode' | undefined {
+  if (options.model) {
+    return undefined
+  }
+  if (options.serviceTier !== undefined) {
+    return 'serviceTier'
+  }
+  return options.fastMode === undefined ? undefined : 'fastMode'
+}

@@ -33,8 +33,10 @@ export type RpcDispatchStreamingOptions = Pick<
 > & {
   /** What the transport proved the caller may do; absent means this host's owner. */
   callerScope?: RpcCallerScope
-  /** Aborts when the caller's connection closes; only for the dispatcher's own waits, never handlers. */
+  /** Aborts when the caller's connection closes. */
   connectionSignal?: AbortSignal
+  /** Short requests that also honor connection cancellation once admitted. */
+  cancelHandlerOnDisconnect?: boolean
   /** In-process callers: runs after admission and feature waits, just before the handler; a throw
    *  refuses the call (a plugin revoked while its call waited). */
   beforeInvoke?: () => void
@@ -51,7 +53,9 @@ export function rpcContextFromTransport(
 ): RpcContext {
   return {
     runtime,
-    signal: options?.signal,
+    signal:
+      options?.signal ??
+      (options?.cancelHandlerOnDisconnect ? options.connectionSignal : undefined),
     requestId: request.id,
     connectionId: options?.connectionId,
     // Session tabs always need this fence. COMPAT(terminal request-addressed unsubscribe): terminal only for phones without `requestId`.

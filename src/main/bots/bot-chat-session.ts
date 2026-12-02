@@ -40,7 +40,7 @@ import {
   botRunAdmission,
   type BotRunFields
 } from './bot-run-message-body'
-import { botStartOptions } from './bot-start-options'
+import { botStartOptions, inheritedManualBotSpeed } from './bot-start-options'
 import { BotSessionRefusedError } from './bot-session-refused-error'
 import { showBotSessionTab } from './bot-session-tab-show'
 import { supportedStructuredSeedOptions } from '../runtime/agent-session/installation/structured-agent-runtime-metadata'
@@ -315,6 +315,7 @@ export async function startBotSession(
       ? { optionsMode: 'replace-model-selection' as const }
       : {}),
     ...(Object.keys(options).length || input.background ? { options } : {}),
+    inheritedBotSpeed: input.background ? undefined : inheritedManualBotSpeed(launch),
     ...(input.message
       ? {
           firstMessage: {

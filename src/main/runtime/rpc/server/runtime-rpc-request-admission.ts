@@ -10,6 +10,7 @@ import { LOCAL_CLI_RPC_CALLER } from '../callers/rpc-caller-identity'
 
 // Short calls that stop on disconnect without long-poll keepalives or admission slots.
 const DISCONNECT_FORWARDED_METHODS = new Set([
+  'bots.speed.set',
   'browser.eval',
   'linear.commentEdit',
   'linear.commentDelete'
@@ -48,13 +49,11 @@ export class RuntimeRpcRequestAdmission extends RuntimeRpcBinaryRouting {
 
     try {
       return await this.dispatcher.dispatch(request, {
-        signal:
-          longPoll ||
-          request.method.startsWith('linear.') ||
-          DISCONNECT_FORWARDED_METHODS.has(request.method)
-            ? context?.signal
-            : undefined,
         connectionSignal: context?.signal,
+        cancelHandlerOnDisconnect:
+          longPoll !== null ||
+          request.method.startsWith('linear.') ||
+          DISCONNECT_FORWARDED_METHODS.has(request.method),
         caller: LOCAL_CLI_RPC_CALLER,
         callerScope,
         pairingOffers: callerScope.kind === 'owner' ? this.ownerPairingOffers() : undefined

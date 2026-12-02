@@ -89,7 +89,9 @@ export const BOT_SPEED_METHODS = [
       const inspected = await withBotSpeedDeadline(context.signal, (operation) =>
         runWithBotSpeedCatalog(runtime, operation, (host) =>
           Promise.allSettled(
-            bots.map((bot) => inspectBotSpeed(runtime, host, bot, cache, operation, true))
+            bots.map((bot) =>
+              inspectBotSpeed(runtime, host, bot, cache, operation, { waitForCatalog: true })
+            )
           )
         )
       )
@@ -140,15 +142,11 @@ export const BOT_SPEED_METHODS = [
               return {
                 ok: true,
                 bot,
-                item: await inspectBotSpeed(
-                  runtime,
-                  host,
-                  bot,
-                  cache,
-                  operation,
+                item: await inspectBotSpeed(runtime, host, bot, cache, operation, {
                   waitForCatalog,
-                  includeHome
-                )
+                  includeHome,
+                  includeDefault: scope !== 'home-only'
+                })
               } as const
             } catch (error) {
               return { ok: false, bot, failure: botSpeedFailure(bot, error) } as const

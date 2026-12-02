@@ -175,8 +175,15 @@ export async function inspectBotSpeed(
   bot: Bot,
   cache: Map<string, Promise<CatalogSnapshot>>,
   operation: BotSpeedOperation,
-  waitForCatalog: boolean,
-  includeHome = true
+  {
+    waitForCatalog,
+    includeHome = true,
+    includeDefault = true
+  }: {
+    waitForCatalog: boolean
+    includeHome?: boolean
+    includeDefault?: boolean
+  }
 ): Promise<InspectedBotSpeed> {
   operation.check()
   const mechanism = botSpeedMechanism(bot.agent)
@@ -193,7 +200,7 @@ export async function inspectBotSpeed(
         ? 'The active Home Chat is on another host.'
         : null
   const backgroundModel =
-    mechanism === 'unsupported'
+    mechanism === 'unsupported' || !includeDefault
       ? undefined
       : botBackgroundLaunchModel(() => runtime.requireStore().getSettings(), bot)
   const [homeOptions, catalog] = await waitForPromiseWithSignal(
@@ -207,15 +214,17 @@ export async function inspectBotSpeed(
         : null,
       mechanism === 'unsupported'
         ? UNSUPPORTED_CATALOG
-        : readBotCatalogSnapshot(
-            runtime,
-            host,
-            bot,
-            cache,
-            operation,
-            backgroundModel,
-            waitForCatalog
-          )
+        : !includeDefault
+          ? UNKNOWN_CATALOG
+          : readBotCatalogSnapshot(
+              runtime,
+              host,
+              bot,
+              cache,
+              operation,
+              backgroundModel,
+              waitForCatalog
+            )
     ]),
     operation.signal
   )
