@@ -120,7 +120,7 @@ it('spends no title call on a run that is given its name, and still names a chat
   })
 })
 
-it('reserves manual bot chats with a tier only when their remembered model supports it', async () => {
+it('keeps the remembered tier when a manual bot chat cannot use the bot override', async () => {
   const catalog = catalogHarness()
   const seed = listing(['gpt-fast', 'gpt-plain'])
   catalog.byFolder[resolveHiddenProbeCwd()] = {
@@ -135,9 +135,10 @@ it('reserves manual bot chats with a tier only when their remembered model suppo
   catalog.resolveAccountHome.mockResolvedValue({ variable: 'CODEX_HOME', path: '/other-account' })
 
   let rememberedModel = 'gpt-plain'
+  let valuesByModel: Record<string, { serviceTier: string }> = {}
   const { running, runtime } = await bots(
     () => ({
-      nativeChatSessionOptions: { codex: { model: rememberedModel, valuesByModel: {} } }
+      nativeChatSessionOptions: { codex: { model: rememberedModel, valuesByModel } }
     }),
     catalog.service
   )
@@ -145,6 +146,16 @@ it('reserves manual bot chats with a tier only when their remembered model suppo
 
   const plain = await startBotSession(runtime, scout)
   expect(running.store.getRecord(plain)?.options).toEqual({ model: 'gpt-plain' })
+
+  valuesByModel = {
+    'gpt-plain': { serviceTier: 'default' },
+    'gpt-fast': { serviceTier: 'default' }
+  }
+  const remembered = await startBotSession(runtime, scout)
+  expect(running.store.getRecord(remembered)?.options).toEqual({
+    model: 'gpt-plain',
+    serviceTier: 'default'
+  })
 
   rememberedModel = 'gpt-fast'
   const fast = await startBotSession(runtime, scout)

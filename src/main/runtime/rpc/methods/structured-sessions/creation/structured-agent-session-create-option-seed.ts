@@ -35,11 +35,10 @@ export async function structuredCreateOptionSeed(
   const overlays = atRest
     ? args.optionsMode !== 'replace-model-selection'
     : Object.keys(args.options).every((id) => id === AGENT_CHAT_PERMISSION_MODE_OPTION_ID)
-  const picked = overlays
-    ? { ...resolved.options, ...args.options }
-    : { ...seededPermissionMode(resolved.options), ...args.options }
+  const seed = overlays ? resolved.options : seededPermissionMode(resolved.options)
+  const picked = { ...seed, ...args.options }
   return args.inheritedBotSpeed
-    ? compatibleManualBotSpeed(args.inheritedBotSpeed, picked, {
+    ? compatibleManualBotSpeed(args.inheritedBotSpeed, picked, seed?.[args.inheritedBotSpeed], {
         runtime: args.runtime,
         worktree: args.worktree,
         resolved,
@@ -52,6 +51,7 @@ export async function structuredCreateOptionSeed(
 async function compatibleManualBotSpeed(
   key: BotSpeedKey,
   options: Readonly<Record<string, string>>,
+  seedSpeed: string | undefined,
   input: CreateCatalogScope
 ): Promise<Readonly<Record<string, string>>> {
   const model = options.model
@@ -99,6 +99,9 @@ async function compatibleManualBotSpeed(
     if (capability.choices.some((choice) => choice.value === speed)) {
       return options
     }
+  }
+  if (seedSpeed !== undefined) {
+    return { ...options, [key]: seedSpeed }
   }
   const { [key]: _incompatibleSpeed, ...compatible } = options
   return compatible
