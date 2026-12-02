@@ -25,6 +25,22 @@ const COMMAND_SCOPED_FLAG_HELP: Record<string, Record<string, string>> = {
   'bot item comment': { text: "--text <text>          The comment's text" },
   'bot item link': { ref: '--ref <ref>            A worker, PR, URL or file to link' },
   'bot item list': { cursor: '--cursor <c>           Cursor printed with the previous page' },
+  'bot speed': {
+    bot: '--bot <name|id>        Target one bot by name or id',
+    agent: '--agent <agent>        Filter bots by agent (e.g. codex, claude)',
+    all: '--all                  Include every bot on this host'
+  },
+  'bot speed set': {
+    bot: '--bot <name|id>        Target one bot by name or id',
+    agent: '--agent <agent>        Bulk-update every bot using this agent (e.g. codex)',
+    all: '--all                  Bulk-update every bot on this host',
+    on: '--on                   Turn Fast mode on',
+    off: '--off                  Turn Fast mode off (force Standard speed)',
+    tier: '--tier <tier>          Select a model-listed speed tier (e.g. priority, ultrafast, default)',
+    inherit: "--inherit              Clear the bot's saved speed override (default-only or both)",
+    'default-only': '--default-only         Update only the saved default for future chats/runs',
+    'home-only': '--home-only            Update only the active Home Chat'
+  },
   'agent list': {
     state: '--state <state>        Only agents in this state: working, blocked, waiting or done'
   },

@@ -31,7 +31,7 @@ export async function resolveAgentModelCatalogAccount(
   }
   const account = scoped
     ? recordCatalogKey(scoped, folder)
-    : await newChatCatalogKey(deps, agent, folder)
+    : await newChatCatalogKey(deps, agent, folder, launch.launchAccountHome)
   if (!current() || !account) {
     return null
   }

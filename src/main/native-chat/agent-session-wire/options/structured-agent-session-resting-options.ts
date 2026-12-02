@@ -15,7 +15,11 @@ import {
 } from './structured-agent-session-option-models'
 
 /** What the asking client takes: whether it reads an answer that names no model. */
-export type StructuredAgentSessionOptionsReader = { readsWithoutModel: boolean; deadline?: number }
+export type StructuredAgentSessionOptionsReader = {
+  readsWithoutModel: boolean
+  deadline?: number
+  signal?: AbortSignal
+}
 
 /** A same-build caller in this process reads as the RPC gate treats one: it takes no model. */
 export const IN_PROCESS_OPTIONS_READER: StructuredAgentSessionOptionsReader = {

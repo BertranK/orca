@@ -99,6 +99,8 @@ export const MOBILE_BOT_RPC_METHODS = [
   'bots.slack.setPostAs',
   'bots.slack.setUpApp',
   'bots.slack.state',
+  'bots.speed.list',
+  'bots.speed.set',
   'bots.suggestions.dismiss',
   'bots.suggestions.start',
   'bots.takeOver',

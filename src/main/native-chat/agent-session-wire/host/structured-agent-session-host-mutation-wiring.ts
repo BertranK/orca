@@ -1,8 +1,8 @@
+import { setStructuredAgentSessionOption } from '../operations/structured-agent-session-set-option'
 import { rebindKeptStructuredAgentSessionAgent } from '../startup/structured-agent-session-kept-agent'
 import {
   cancelStructuredAgentSessionTurn,
   respondToStructuredAgentSessionPrompt,
-  setStructuredAgentSessionOption,
   changeStructuredAgentSessionThreadGoal
 } from '../operations/structured-agent-session-host-mutations'
 import {
@@ -147,8 +147,9 @@ export function structuredAgentSessionMutationDelegates(
       approveStructuredAutoReviewDenial(context(), sessionId, itemId),
     setOption: (
       caller: StructuredAgentSessionCaller,
-      params: Parameters<typeof setStructuredAgentSessionOption>[2]
-    ) => setStructuredAgentSessionOption(context(), caller, params),
+      params: Parameters<typeof setStructuredAgentSessionOption>[2],
+      beforeWrite?: () => void
+    ) => setStructuredAgentSessionOption(context(), caller, params, beforeWrite),
     switchProvider: (
       caller: StructuredAgentSessionCaller,
       params: SwitchStructuredAgentSessionProviderParams

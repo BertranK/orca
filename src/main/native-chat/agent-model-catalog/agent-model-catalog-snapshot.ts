@@ -93,6 +93,7 @@ export function agentModelCatalogRequestKey(
     ],
     released: agentModelCatalogReleasedOwner(record),
     workspacePath: params.workspacePath,
+    launchAccountHome: params.launchAccountHome,
     inSessionWorkspace:
       inWorkspace && record ? [record.location.workspaceId, record.launchDirectory] : undefined,
     legacy: params.legacy

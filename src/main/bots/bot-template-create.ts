@@ -5,7 +5,8 @@ import type { Bot } from '../../shared/bot-types'
 import { BOT_OWN_SKILLS_FOLDER } from '../../shared/bots/bot-package'
 import { botTemplate, type BotTemplate } from '../../shared/bots/bot-templates'
 import type { BotCreateParams } from '../../shared/rpc-contract/bots-params'
-import type { BotController, BotOrigin } from './bot-controller'
+import type { BotController } from './bot-controller'
+import type { BotOrigin } from './bot-new-record'
 import {
   applyBotPackage,
   type BotPackageApply,

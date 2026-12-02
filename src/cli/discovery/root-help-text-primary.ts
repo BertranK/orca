@@ -94,6 +94,8 @@ export const ROOT_HELP_TEXT_PRIMARY = [
   '  automations cancel-run    Cancel an automation run Orca still shows as running',
   '',
   'Bots:',
+  '  bot speed                 Show saved default and active Home Chat Fast mode speed for bots',
+  '  bot speed set             Turn Fast mode on/off or set speed tier for one or all bots',
   '  bot reply                 Answer, as the bot, where this run was woken',
   '  bot connectors            Show which tool each service uses and whether it is signed in',
   '  slack find|check          Find a Slack channel by name or link; check the bot is in it',

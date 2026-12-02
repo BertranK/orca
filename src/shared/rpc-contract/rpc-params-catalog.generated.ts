@@ -262,6 +262,7 @@ import {
   BotShareStatusParams,
   BotShareStop
 } from './bots-share-params'
+import { BotSpeedList, BotSpeedSet } from './bots-speed-params'
 import {
   BotToolAdd,
   BotToolFinishSignIn,
@@ -1456,6 +1457,8 @@ export const RPC_PARAMS_BY_METHOD = {
   'bots.slack.setPostAs': BotSlackPostAs,
   'bots.slack.setUpApp': BotSlackSetUp,
   'bots.slack.state': BotSlackBot,
+  'bots.speed.list': BotSpeedList,
+  'bots.speed.set': BotSpeedSet,
   'bots.suggest': BotSuggest,
   'bots.suggestions.dismiss': BotSuggestionAct,
   'bots.suggestions.start': BotSuggestionAct,

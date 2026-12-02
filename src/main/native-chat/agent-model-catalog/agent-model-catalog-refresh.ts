@@ -27,6 +27,7 @@ export type AgentModelCatalogLaunch = {
   agent: string
   records: AgentModelCatalogReadRecords
   workspacePath?: string | null
+  launchAccountHome?: AgentModelCatalogReadParams['launchAccountHome']
   inSessionWorkspace?: true
   legacy?: boolean
   /** Resolves saved scope only and lists nothing (a saved-only read, or a deleted chat's). */
